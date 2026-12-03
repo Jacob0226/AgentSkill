@@ -28,7 +28,7 @@ SGLang 沿用 V4 的實作，entry class 是 `DeepseekV4ForCausalLM`，DSpark dr
 |---|---|
 | **FP4 E2M1**（每 32 個元素一個 ue8m0 scale） | 40 層的 384 個 routed experts，以及 DSpark 3 層的 128 個 routed experts |
 | **FP8 e4m3 block 32×32**（ue8m0 scale） | attention 的 `wq_a` / `wq_b` / `wkv` / `wo_b`、shared expert、indexer `wq_b`、Engram 表與 `engram.wkv`、DSpark `main_proj` |
-| **BF16 / FP32** | `wo_a`（checkpoint 有 scale，載入時 dequant 成 bf16，log 印 `Finished streaming dequant fp8 wo_a`）、compressor（ratio 2 的 `wkv`/`wgate` 用 fp32，ratio 1 的 `wkv` 用 bf16）、indexer `wk` / `weights_proj`、router `gate`、`hc_*`、norm、`attn_sink`、`lm_head` |
+| **BF16 / FP32** | `wo_a`（checkpoint 有 scale，載入時 dequant 成 bf16，log 印 `Finished streaming dequant fp8 wo_a`）、compressor（checkpoint 是 bf16；ratio 2 的 `wkv`/`wgate` 以 fp32 計算，ratio 1 的 `wkv` 是 bf16 權重配 fp32 GEMM）、indexer `wk` / `weights_proj`、router `gate`、`hc_*`、norm、`attn_sink`、`lm_head` |
 
 參考來源：
 
@@ -43,6 +43,12 @@ SGLang 沿用 V4 的實作，entry class 是 `DeepseekV4ForCausalLM`，DSpark dr
 | Engram | `python/sglang/srt/layers/engram.py`、`engram_staging.py`、`arg_groups/engram_config.py` |
 | Attention backend（HIP） | `python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py`（`DeepseekV4HipRadixBackend`）、`layers/attention/dsv4/` |
 | KV pool | `python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py`（`DeepSeekV4TokenToKVPool`） |
+
+SGLang 載入時，`configs/deepseek_v41.py` 的 `normalize_deepseek_v41_config` 把 `text_config` 攤平到最上層，
+並把 `architectures` 從 `DeepseekV41ForCausalLM` 改寫成 `DeepseekV4ForCausalLM`。Config class 用 `DeepseekV41Config`，因為原本的 V4 config
+不接受 ratio 1 和 2；它預設 `hc_pre_from_prev_sublayer=True`（Single-Pass mHC）、`q_head_norm=False`（Q 沒有逐 head 的 RMSNorm）。
+V4.1 的 compressor 和 indexer 是 `layers/attention/dsv4/dsv41_sparse.py` 的 `DeepseekV41Compressor`、`DeepseekV41Indexer`。
+V4 的 `Compressor` 和 `C4Indexer` 雖然還在，但 V4.1 不會用到。
 
 SGLang 的路徑以 kk 的 tree `88894091e9` 為準（見 `serving-and-repro.md`）。各文件引用程式碼時以
 **函式 / class 名稱** 為準，不寫行號。

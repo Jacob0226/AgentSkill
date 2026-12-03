@@ -15,8 +15,12 @@
 | `hc_{attn,ffn}_base` | [24] | 係數的 bias |
 | `hc_{attn,ffn}_scale` | [3] | pre / post / comb 三段各自的 scale |
 
-24 = (2 + hc_mult) × hc_mult = pre 4 + post 4 + comb 16。`hc_split_sinkhorn` 把它切開，comb 用
-Sinkhorn 20 次迭代做成 doubly stochastic。
+24 = (2 + hc_mult) × hc_mult = pre 4 + post 4 + comb 16。`hc_split_sinkhorn` 把它切開：
+`pre = sigmoid(·) + eps`、`post = 2 · sigmoid(·)`（`MHC_POST_MULT_VALUE=2.0`）、`comb` 先 softmax 再做 20 次 Sinkhorn，
+變成 doubly stochastic 的 4×4。
+
+SGLang：`DeepseekV41Config` 預設 `hc_pre_from_prev_sublayer=True`（Single-Pass），對應 `HcConfig.pre_from_prev=True`。
+V4.1 checkpoint **沒有 `hc_head_*` 權重**（V4 有），最後的收斂直接用最後一個 FFN 的 `pre`。
 
 ### 計算
 
@@ -54,8 +58,9 @@ memory traffic 減半；MI355X 上是 `SGLANG_HIP_DSV41_MEGA_MHC=1`，PR #51267�
 
 ### 頭尾
 
-- 開頭：embedding 複製 4 份（`h.unsqueeze(2).repeat(1,1,4,1)`），`pre_mix = one-hot(stream 0)`
-  （`make_identity_pre_mix`），所以 layer 0 的 attention 輸入就是 embedding 本身。
+- 開頭：embedding 複製 4 份（`h.unsqueeze(2).repeat(1,1,4,1)`；SGLang 是 `hc_broadcast`），`pre_mix = one-hot(stream 0)`
+  （`make_identity_pre_mix`；SGLang 的 `_combine` 在第一個 sublayer 直接取 `norm(R[:, 0, :])`），所以 layer 0 的 attention 輸入就是 embedding 本身。
+- MI355X kernel：`flydsl_mega_mhc`（`deepseek_common/amd/deepseek_v4_fused_mhc.py`，`SGLANG_HIP_DSV41_MEGA_MHC`，預設 `..._MAX_ROWS=2048`，kk script 設 65536，讓大 prefill 也走 Mega-mHC）；其他情況是 `hc_boundary_fused_deferred`、`aiter.ops.mhc.mhc_pre/mhc_post`、`_hip.hc_post`。
 - 結尾：`hc_pre(h, 最後一層的 ffn_pre)` → `norm` → `lm_head`。不是平均。
 - DSpark 讀的是 layer 37、38、39 的 **attention 輸入**（`h.mean(dim=2)`，4 條平均），在 Engram 之後、
   進入該層之前取。
@@ -101,11 +106,13 @@ image token 的 gate 強制為 0。Engram 加在 **該層 Block 之前**（layer
 
 | 項目 | 值 |
 |---|---|
-| 表大小 | 每層 ≈ 384M × (256 B + 8 B scale) ≈ 101 GB（94 GiB），兩層約 196B 參數 |
-| placement | `--engram-config` 的 `placement: cpu`、`replication: per_node`；`SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1`、`..._LAYOUT=shared` |
-| lookup | `lookup: auto` → `all_reduce`（每個 rank 查自己那段 row，其他填 0，再 all-reduce） |
-| staging | c256 設定開 `SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING=1`（PR #52770） |
-| 已知警告 | Crusoe 沒有 huge pages，log 會印 expect ~10x slower lookups |
+| 表大小 | 每層 ≈ 384M × (256 B + 8 B scale) ≈ 101 GB；log：`engram host table layer 1: replication=per_node, 96681 MiB resident` |
+| placement | `--engram-config` 的 `placement: cpu`、`replication: per_node`（一個 node 一份完整的表，用 memfd 共享給同 node 的 rank）。舊 env `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1`、`..._LAYOUT=shared` 已 deprecated，會被轉成這個 config |
+| lookup | log：`Engram lookup auto -> all_reduce`。`auto` 只有 CUDA 才會選 `peer_read` / `all_to_all`，ROCm 一律是 `all_reduce`（HIP 上用 int32 view 加總，bit-exact） |
+| staging | c256 設定開 `SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING=1`（PR #52770）：HIP 沒有 ATS，改由 scheduler 在 CPU 算 hash、把 row 收進 pinned buffer、用 side stream 拷上 GPU（`EngramRowStager`，`engram_staging.py`） |
+| **huge pages** | Crusoe 的 log：`0 MiB in huge pages (0%). No huge pages: expect ~10x slower lookups (one TLB miss per row); transparent_hugepage/shmem_enabled is 'never'`。每個 token 每個 Engram 層要隨機讀 24 個 264 B 的 row，沒有 huge pages 時每個 row 都是一次 TLB miss。比較不同機器的 prefill 吞吐前先看這行 |
+
+Engram 只對新的 extend row 算（cached prefix 不會重查），所以它的成本跟「新 prefill token 數」成正比。`wkv` 是 157M 參數的 FP8 GEMM，每 token 約 0.31 GFLOP。
 
 ## MoE（40 層全部）
 
@@ -123,6 +130,8 @@ config 沒有 `n_group` / `topk_group`，所以沒有 V3 那種 group-limited ro
 
 SGLang / MI355X：
 
+- MoE class 是 `DeepseekV2MoE(is_deepseek_v4=True)`；router 權重 BF16、logits FP32（aiter `aiter_dsv3_router_gemm`），`TopK(scoring_func="sqrtsoftplus", use_grouped_topk=False)`。
+- ROCm 上 `mlp.experts.fp8_activations=True`：MXFP4 權重配 MXFP8 activation（aiter）。
 - EP2 時 shared expert 不 fusion，log 印 `Shared experts fusion optimization is disabled`。
 - `--moe-runner-backend`、routed MXFP8 路徑（PR #51269）與 FP4 expert 的 kernel 選擇見 `serving-and-repro.md`。
 - DSpark 的 MoE 是另一組：128 routed top-3 + 1 shared（`dspark_n_routed_experts`、`dspark_num_experts_per_tok`）。

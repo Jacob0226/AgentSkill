@@ -164,7 +164,7 @@ base main `38fe63b188` + 本地 fix `b5bc56aad4`，再疊 10 個 PR（`merge_prs
 
 - **memlock**：不是 12-02 變慢的原因，但沒有 `--ulimit memlock=-1:-1` 時 HiCache 的 mlock 會失敗。
 - **aiter `@lru_cache(maxsize=32)`**：沒 patch 會在 AgentX 長跑中 GPU memory access fault。
-- **Crusoe 沒有 huge pages**：Engram host lookup 會慢（log 警告約 10x），目前接受。
+- **Crusoe 沒有 huge pages**：server log 印 `engram host table layer 1: ... 0 MiB in huge pages (0%). No huge pages: expect ~10x slower lookups (one TLB miss per row); transparent_hugepage/shmem_enabled is 'never'`。Engram lookup 的成本跟新 prefill token 成正比，在 prefill 吞吐不夠時（c256）可能有影響。要改需要 host root（`/sys/kernel/mm/transparent_hugepage/shmem_enabled`）。跨機器比數字前，先比這行。
 - **node 狀態**：同一台機器上的其他 container 吃掉 host memory 時，HiCache 和 Engram host table 會互搶；跑之前先 `free -g`、`docker ps`。
 
 ## 重跑前檢查清單

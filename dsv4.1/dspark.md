@@ -54,6 +54,15 @@ flowchart TD
   沒辦法表達的「下一個 token 依賴剛 sample 出來的 token」。
 - **confidence head**：每個 draft 位置一個分數，可用來決定這一步要 verify 多少個 draft（adaptive draft length）。
 
+## SGLang 實作
+
+- `configs/model_config.py` 看到 checkpoint 帶 `dspark_*` 欄位，就把 draft arch 換成 `DeepseekV4ForCausalLMDSpark`；用 EAGLE 時則是 `DeepseekV4ForCausalLMNextN`。DSV4 只允許 `EAGLE`（topk 1）或 `DSPARK`。
+- Draft 的權重路徑預設就是 target 的路徑，`mtp.{0,1,2}.*` 由 `_remap_dspark_weight_name` 載入；`embed_tokens` 和 `lm_head` 透過 `attach_shared_modules` 跟 target 共用。
+- Target forward 在 layer 37–39 的 **輸入** 擷取 `mhc_stream_mean(state.residual)`，存進 `AuxHiddenStatePacker`；開 bounded replay 時只擷取 tail row。三份 concat 成 15360 維，經 `project_target_hidden`（`main_proj` + `main_norm`），再經各 stage 的 `wkv`，寫成該 stage 的 SWA context KV（`write_target_hidden_kv`）。Context 只以 KV 的形式進來，不會加進 residual。
+- Markov head：`markov_w1` / `markov_w2` 各是 [129280 × 256]。開 `SGLANG_DSPARK_OPT_MARKOV_W2_BF16` 時用 BF16，並依 TP 切分。取樣是 `draft_markov_block`（`MarkovSampleStep` / `MarkovGreedyStep`）。
+- Verify：`SGLANG_RAGGED_VERIFY_MODE` 可設 `static`、`cap-accept`、`compact`。AgentX 用 `static`，每個 request 固定 verify 6 個 token；另外兩種模式會用 confidence head 決定每個 request 的 verify 長度。
+- Engram 的 n-gram history 在 verify 之後才 commit（`commit_after_verify`）。
+
 ## SGLang / MI355X 設定
 
 | 項目 | 值 |

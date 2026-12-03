@@ -54,6 +54,19 @@ indexer logits 出現 8 次，top-k-within-candidates 出現 4 次，sparse atte
 
 所以短 context 的 profile **看不到** indexer 和 candidate kernel。要 profile indexer，c1 context 必須超過 16384 個 token。
 
+decode CUDA graph 也依 context 分成幾個變體（`layers/attention/graph_variants.py`）：
+
+| 變體 | 條件（batch 內最長的 seq） | indexer 做什麼 |
+|---|---|---|
+| `candidate_all` | ≤ 512 | 不算分數，全選 |
+| `candidate_c2_all` | ≤ 1024 | c2 全選（每 2 token 一個 entry） |
+| `candidate_unfiltered` | ≤ 16384 | 算分數取 top-512，不做 candidate 篩選 |
+| `candidate_filtered` | 更長 | 完整的兩層級 |
+
+Reuse 層沿用 top-k 的方式：每個 ratio 每次 forward 只有一份 `sparse_page_indices(ratio)`（`c1_sparse_page_indices` / `c2_sparse_page_indices`），index 層原地改寫，後面同 ratio 的層直接讀，沒有逐層的副本。
+
+attention 前半段：`wq_a` 和 `wkv` 預設融合成一個 `wqkv_a`（5120 → 1280 + 512，`SGLANG_OPT_FUSE_WQA_WKV=1`）；ratio 2 的 compressor 把 `wkv` 和 `wgate` 融合成 `wkv_gate`（5120 → 1024）。
+
 HIP 上 ratio 1 / 2 的 source 層在 prefill 時固定是 eager break（`low_ratio_prefill_graph = False`）。
 
 ## 程式碼位置速查
