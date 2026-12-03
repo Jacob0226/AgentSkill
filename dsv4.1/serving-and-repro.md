@@ -31,9 +31,24 @@ TTT/GPU = 結果 json 的 `request_metrics.throughput.per_gpu.total_tput_tps`；
 | `bytes_per_full_token` | 1527.25 |
 | pool sizes | `full=33,990,400`、`swa=1,680,384`、`c4=8,497,600`、`c128=265,550` |
 
-`c4` / `c128` 是沿用 V4 的欄位名，數值剛好是 `full/4`、`full/128`；V4.1 實際的 global KV 是 c1（layer 20）
-和 c2（layer 2、8、14），見 `csa2-attention.md`。`swa=1,680,384` 個 slot ÷ 128 ≈ 13k 個 request 的 SWA
-空間（43 層）。
+`c4` / `c128` 是沿用 V4 的欄位名，數值剛好是 `full/4`、`full/128`；V4.1 沒有這兩種 pool，實際的
+global KV 是 c1（layer 20）和 c2（layer 2、8、14），見 `csa2-attention.md`。
+
+**SWA pool 大部分是 prefix tail 的預留。** V4.1 沒有設 `swa_full_tokens_ratio`（log 顯示的 0.8 沒有作用），
+`DSV4PoolConfigurator` 改用 cap mode（`_resolve_swa_cap_tokens`）：
+
+```
+swa_tokens = ceil_256( per_req × max_running_requests / attn_dp + 2 × chunked_prefill + 256
+                       + swa_prefix_tails × (128 + 256) )
+per_req    = 128 + SGLANG_SWA_EVICTION_INTERVAL(128) × draft_tokens + 256 + decode_alloc
+```
+
+`--swa-prefix-tails 4096` 單獨就佔 4096 × 384 = 1,572,864 個 slot，每個 slot 40 層 × 528 B = 21,120 B，
+約 33.2 GB，就是 log 的 `swa_fixed=33.88 GB`。一個 cached prefix 只有在它最後一個 window 還有 SWA slot 時
+才能重用，所以這個數字決定 radix tree 裡能保留多少個可重用的 session 尾端。
+
+`page_size` 在 GPU 上固定 256（FULL page、SWA page、HiCache page 都是它）；c2 page = 128 slot，index page = 64 slot。
+`c128_page_size` 只給 NPU 用。
 
 ## HiCache host pools（`--hicache-ratio 4`，全部 mlock）
 
@@ -50,9 +65,32 @@ TTT/GPU = 結果 json 的 `request_metrics.throughput.per_gpu.total_tput_tps`；
 合計每個 rank ≈ 355 GB host memory，一個 lane（2 rank）≈ 710 GB，再加 Engram host table。一台機器跑兩個
 lane 時 host memory 很緊，container 必須有 `--ulimit memlock=-1:-1 --cap-add IPC_LOCK`。
 
-Radix tree 是 `UnifiedRadixCache`（`hybrid_swa`，`RustUnifiedTreeCore`）。`--swa-prefix-tails 4096`
-讓命中的 prefix 保留尾端 4096 token 的 SWA，配合 SWA Bounded Replay（`--enable-decoder-swa-bounded-replay`）
-避免整段重算。
+SWA host pool 是 40 層加上打包進來的 3 個 DSpark draft 層，所以是 43 層。ratio-2 的 pending-pair state 不備份
+（page 邊界是偶數，不會有未配對的 token）。`--hicache-size` 對 DSV4 無效，只能用 `--hicache-ratio`。
+`page_first_direct` layout 讓一個 host page 連續存一個 FULL page 的所有層；`io_backend=direct` 備份時一次寫全部層，
+載入時逐層，attention 讀 KV 前會先 `wait_layer_transfer(layer_id)`。
+
+mlock 由 `pool_host/common.py` 的 `_mlock_host_buffer` 做：成功時 log 印 `Host buffer mlock: ... GiB ... locked`；
+失敗時印 `mlock of a ... GiB pinned host buffer ... failed ... grant CAP_IPC_LOCK`。buffer 仍然是 pinned，但可能被換頁。
+
+Radix tree 是 `UnifiedRadixCache`（`hybrid_swa`，`RustUnifiedTreeCore`）。
+
+## SWA Bounded Replay 在 server 上的行為
+
+**Decoder replay（`--enable-decoder-swa-bounded-replay`，AgentX 有開）**
+
+- `DeepseekV4Model` 設 `late_layer_start = max(kv_source_layer_ids) = 20`。extend batch 裡，layer 20 先對所有 row
+  寫 c1 KV 和 index K（`write_tail_source_kv`），layer 20-39 再只跑每個 request 最後 128 個 extend row
+  （`LateLayerTail`、`enter_late_layer_tail`）。
+- 要 prompt logprob 或 full hidden state 的 request 會整段跑（`_late_layer_whole_extend`）。
+- prefix 命中時，`_req_radix_key` 把 match 長度限制在 `len(prompt) − 128`，再往下對齊到 256，所以
+  **每次命中都會重新 prefill 128 – 383 個 token**，用來重建 decoder 各層的 SWA。
+- HIP 上 `DecoderReplayTail` 的 tail CUDA graph 只在 `attn_dp_size == 1` 時建；DEP2 下 tail 是 eager 跑的。
+- 數值上與完整 prefill 不完全相同（help 文字：Not numerically equivalent to full prefill）。
+
+**Encoder replay（`--enable-encoder-swa-bounded-replay`）**：`validate_deepseek_v41_features` 在 ROCm + DP attention
+時直接拒絕，所以 AgentX 的 DEP2 設定不能開。它會把 target 層的 SWA 改成 per-request ring（`RequestWindowMemory`），
+radix tree 只存 c1 / c2 KV，命中時用所有 40 層 replay 最後 ≤128 個 token。
 
 ## AgentX 環境
 

@@ -137,8 +137,19 @@ AgentX 設定把 main KV 存成 FP8：每個 entry 512 B + 16 B scale = **528 B*
 |---|---|
 | layer 20 | 528 + 68 = 596 B / token |
 | layer 2、8、14 | 3 × 596 / 2 = 894 B / token |
-| 合計（推算） | ≈ 1490 B / token |
-| server log | `bytes_per_full_token=1527.25`（多出的 ≈ 37 B 未核對，可能是 page 對齊或額外 metadata） |
+| 合計 | ≈ 1490 B / token（`DSV4PoolConfigurator._compressed_bytes_per_full_token` 的算法） |
+| server log | `bytes_per_full_token=1527.25` = 1490 × 41/40；有 speculative decoding 時 configurator 會乘上 `(40 + 1) / 40` |
+
+Layout 由兩個 env 決定（`select_dsv4_kv_layout`、`resolve_compressed_kv_layout`，`kernels/ops/attention/dsv4/kv_layout.py` 的 `KVLayout`）：
+
+| `SGLANG_DSV4_KV_LAYOUT` | SWA entry | 說明 |
+|---|---|---|
+| `v4`（**預設**） | 448 fp8 nope + 64 bf16 rope + 8 B scale = 584 B | V4 格式 |
+| `v41` | 512 fp8 + 16 ue8m0 = 528 B | rope 也量化 |
+| `v41_new`（AgentX 用這個） | 同 v41，但每個 token 的 data 與 scale 交錯存放 | 給 aiter OPUS `mla_sparse_prefill_v41` 讀 |
+
+`SGLANG_DSV4_COMPRESSED_KV_LAYOUT`：`auto`（預設）在 v41 下讓 c1 / c2 用 FP4（288 B，跟官方一樣）；`fp8` 強制 528 B。
+AgentX 用 `fp8`，所以 c2 host page 是 128 × 528 = 67584 B，而不是 FP4 的 36864 B。
 
 HiCache host pool 的 page 大小也對得上：`deepseek_v4_c1` item 135168 B / page（page 256 token × 528 B），
 `deepseek_v4_c2` 67584 B / page（256 token / 2 × 528 B），`c1_indexer` 16384 B（256 × 64），

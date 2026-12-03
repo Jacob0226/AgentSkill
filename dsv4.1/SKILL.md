@@ -127,6 +127,7 @@ gate 壓成 1 個 entry，1 = 每個 token 一個 entry（不壓縮，只是投�
 | `csa2-attention.md` | 單層 attention 的完整 dataflow（Q、SWA、compressor、indexer、sparse attention、grouped 輸出投影）、三種模式、hierarchical indexer、FP4 KV 格式、每 token KV 大小推導 |
 | `mhc-engram-moe.md` | Single-Pass mHC 的數學與 Mega-mHC、Engram 的 hash 與 gate、MoE router（sqrtsoftplus、VL bias） |
 | `dspark.md` | DSpark draft 的結構、Markov head、confidence head、SGLang 的 verify 參數 |
+| `sglang-hip-path.md` | HIP 上的 backend 選擇、每種 layer 跑哪些 kernel（從程式碼讀出，尚未用 trace 驗證）、indexer 捷徑、程式碼位置速查 |
 | `serving-and-repro.md` | MI355X 上的 pool sizing 與 HiCache host pool、SWA Bounded Replay 的 server 參數、AgentX 環境（image、kk tree、PR stack、router）、重跑前檢查清單與已知陷阱 |
 
 ## 常見誤判（讀 trace / debug 前先確認）
@@ -135,7 +136,10 @@ gate 壓成 1 個 entry，1 = 每個 token 一個 entry（不壓縮，只是投�
 - **大部分層沒有 indexer。** 只有 8 層（2、8、14、20、24、28、32、36）跑 indexer，30 層是 Reuse。indexer 成本要除以 8，不是 38。
 - **只有 4 層寫 global KV。** `deepseek_v4_c2` pool 是 3 層（2、8、14），`deepseek_v4_c1` 是 1 層（20）。HiCache log 的 `layers=3` / `layers=1` 就是這個。
 - **SWA pool 有 43 層。** 40 層 + 3 個 DSpark stage 都有自己的 128-token SWA；它是每個 request 固定大小，不隨 context 成長。
-- **MI355X 上 main KV 不是 FP4。** `SGLANG_DSV4_COMPRESSED_KV_LAYOUT=fp8` 時每個 main KV entry 528 B（FP8），不是官方的 288 B（FP4）；server log 的 `bytes_per_full_token=1527.25` 比官方的 890 大就是這個原因。
+- **MI355X 上 main KV 不是 FP4。** `SGLANG_DSV4_COMPRESSED_KV_LAYOUT=fp8` 時每個 main KV entry 528 B（FP8），不是官方的 288 B（FP4），每 token 約 1490 B；server log 的 `bytes_per_full_token=1527.25` 再乘上 speculative 的 41/40。另外 `SGLANG_DSV4_KV_LAYOUT` 預設是 `v4`，沒設成 `v41` / `v41_new` 就會用 V4 格式。
+- **短 context 的 profile 看不到 indexer。** compressed 長度 ≤ 512 時 indexer 直接走 identity top-k；≤ 16384 時跳過 candidate 兩層級。要 profile indexer，context 至少要 16k 以上。
+- **SWA pool 大部分是預留。** `--swa-prefix-tails 4096` 佔了約 33 GB（log 的 `swa_fixed`），用來保留 radix tree 裡可重用的 session 尾端。
+- **prefix 命中也會重算 128 – 383 個 token。** Decoder SWA Bounded Replay 需要重建 decoder 的 SWA，所以 cache hit 的 request 仍然有一小段 prefill。
 - **K 和 V 是同一個 tensor。** attention 是單 KV head 的 MQA，K 與 V 共用 512 維 latent；輸出要做一次 inverse RoPE（rope 的 64 維），再經 8 組 block-diagonal `wo_a` 和 `wo_b`。
 - **`dp_size` 回報 1。** `--dp 2 --enable-dp-attention` 會被轉成 `attn_dp_size=2, dp_size=1`。舊 router（`sglang-router 0.3.2`）會因此把所有 request 送到 DP0，見 `serving-and-repro.md`。
 - **EP 下沒有 shared expert fusion。** EP2 時 log 印 `Shared experts fusion optimization is disabled`，即使傳了 `--enforce-shared-experts-fusion`；trace 裡會看到獨立的 shared expert GEMM。
