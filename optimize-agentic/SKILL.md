@@ -5,8 +5,9 @@ description: >-
   request 實際跑在多大的 decode batch、它們的 TPOT 有多少是 decode step、多少是被 prefill
   卡住的 stall，再決定要 profile decode（哪個 batch、多長 context）還是 prefill。Use when
   optimizing, profiling or explaining Agentic / AgentX P90 Int (P90 interactivity, TPOT tail),
-  comparing MI355X vs B200 on Agentic, or choosing what fixed-length profile represents an
-  Agentic concurrency.
+  comparing MI355X vs B200 on Agentic, choosing what fixed-length profile or decode batch
+  represents an Agentic concurrency (the tail requests' batch, not conc or the run median), or
+  sizing a monokernel's covered width for a new model.
 ---
 
 # 優化 Agentic 的 P90 Interactivity
@@ -24,6 +25,28 @@ GLM-5.3-Flash TP4 實測（`Decode batch` log 的 `#running-req`）：
 | 64 | 5 / 26 / 42 / 77 |
 
 conc 16 大部分時間的 decode batch 只有 1–4。所以 `BenchFixedLength` 的 conc 16（decode batch 固定 16）不能直接代表 Agentic 的 conc 16。要先知道真相，再決定 profile 什麼。
+
+## 挑 trace 的規則：用決定 P90 那群 request 的 decode batch
+
+**要 profile 和優化的 decode batch，是決定 P90 的那群 request（P85–P95）decode 期間的 batch。不是 conc，也不是整段 run 的中位數。** P90 Int 只看最慢的 10% request，而慢的 request 正好是在大 batch、長 context、被 prefill 卡住時 decode 的那些，所以它們的 batch 比整段 run 的中位數大得多。
+
+GLM-5.3-Flash TP4（MI355X 1106 + PRs，FP8 KV，MTP5 golden 3.56；整段 run 取自上面的表，P85–P95 取自下面的實例）：
+
+| conc | 整段 run 的 decode batch p50 | P85–P95 那群的 decode batch p10 / p50 / p90 | 該 profile 的 batch |
+|---|---|---|---|
+| 16 | 2 | 3 / 6 / 9 | 6（不是 2，也不是 16） |
+| 32 | 5 | 8 / 16 / 19 | 16（不是 5，也不是 32） |
+| 64 | 26 | 32 / 47 / 61 | 約 48（不是 26，也不是 64） |
+
+挑錯的後果：
+
+- **用 conc（fixed-length bs = 64）**：batch 太大，profile 出來的瓶頸（例如通訊、MoE 大 batch）不是 tail request 實際碰到的。
+- **用整段 run 的中位數（bs 26）**：batch 太小，優化的是本來就快、不影響 P90 的 request，P90 不會動。
+- **context 也一樣**：用 P85–P95 那群的 ISL（GLM-5.3-Flash 約 128K），不是 8K 的 fixed-length。曾用 64K 量 indexer，但 tail 在 128K 左右，context 越長的 kernel 收益會被低估。
+
+這條規則也決定 **monokernel 要涵蓋多寬**：涵蓋範圍要包住 P85–P95 那群的 batch p10–p90，不是整段 run 的分布。GLM-5.3-Flash 的 wide launch（MTP5，3–32 個 request）在 conc 16 / 32 有效（P90 +4.5% 到 +6.6%）；但在上游 stack（bf16 KV、TileLang DSA）的 conc 64，decode step 有 47–49% 超過 32 個 request，tail 那群幾乎都在涵蓋範圍外，兩輪 P90 −1.8% / −0.8%（2026-11-27，`/shared_nfs/jacchang/agentx_1127_pr186_hicache/`）。
+
+換新 model 或新 stack 時，batch 分布會變（stack 越慢，回饋效應越大，batch 越大），所以不要沿用上面的數字：先用新 stack 跑一次 3600s Agentic，用 `agentic_tail.py` 重算 P85–P95 那群的 batch 和 ISL，再挑 profile 的點。
 
 ## P90 Int 是什麼
 
@@ -81,7 +104,7 @@ python3 ~/SGLang-benchmarks/tools/agentic_tail.py \
 - **回饋效應（Little's law）**：request 越慢，同時在 decode 的就越多，decode batch 越大，又更慢。MI355X 的 conc 32 在 decode batch 13–24 的時間占 5.3%，B200 只有 1.2%。比較 per-batch 速度時，要記得兩邊的 batch 分布也不同。
 - **server log 的時間解析度**：`Decode batch` 每 40 個 decode step 印一行，timestamp 只到秒。單一 request 的 batch 是平均值，看 group 統計就好。
 - **golden AL**：每步固定約 3.56 token（tokens / chunk），real AL 的 tail 會更差，兩種線不要混著比。
-- **monokernel 的行數上限**：verify 最多 16 行。MTP5 每個 request 6 個 token，只能涵蓋 decode batch ≤2；MTP3 是 4 個 token，涵蓋 ≤4。目前 conc 16–64 沒有開 monokernel。
+- **monokernel 的行數上限**：narrow launch 的 verify 最多 16 行。MTP5 每個 request 6 個 token，只能涵蓋 decode batch ≤2；MTP3 是 4 個 token，涵蓋 ≤4。GLM-5.3-Flash 的 wide launch（sgl-amd-mono#186，`--enable-linear-replayssm-spec`）涵蓋 MTP5 的 3–32 個 request（18–192 行）；更大的 step 走 SGLang 的 path。判斷有沒有效，要拿涵蓋範圍去對 P85–P95 那群的 batch（見「挑 trace 的規則」）。
 - **不考慮 multi stream。**
 
 ## GLM-5.3-Flash 實例（2026-11-08）
