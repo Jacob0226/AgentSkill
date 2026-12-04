@@ -109,7 +109,7 @@ image token 的 gate 強制為 0。Engram 加在 **該層 Block 之前**（layer
 | 表大小 | 每層 ≈ 384M × (256 B + 8 B scale) ≈ 101 GB；log：`engram host table layer 1: replication=per_node, 96681 MiB resident` |
 | placement | `--engram-config` 的 `placement: cpu`、`replication: per_node`（一個 node 一份完整的表，用 memfd 共享給同 node 的 rank）。舊 env `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1`、`..._LAYOUT=shared` 已 deprecated，會被轉成這個 config |
 | lookup | log：`Engram lookup auto -> all_reduce`。`auto` 只有 CUDA 才會選 `peer_read` / `all_to_all`，ROCm 一律是 `all_reduce`（HIP 上用 int32 view 加總，bit-exact） |
-| staging | c256 設定開 `SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING=1`（PR #52770）：HIP 沒有 ATS，改由 scheduler 在 CPU 算 hash、把 row 收進 pinned buffer、用 side stream 拷上 GPU（`EngramRowStager`，`engram_staging.py`） |
+| staging | c256 設定開 `SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING=1`（PR #52770）：HIP 沒有 ATS，改由 scheduler 在 CPU 算 hash、把 row 收進 pinned buffer、用 side stream 拷上 GPU（`EngramRowStager`，`engram_staging.py`）。在沒有 shmem huge pages 的機器（Crusoe）上是負的：關掉後 c256 +8%，見 `serving-and-repro.md` 陷阱 3 |
 | **huge pages** | Crusoe 的 log：`0 MiB in huge pages (0%). No huge pages: expect ~10x slower lookups (one TLB miss per row); transparent_hugepage/shmem_enabled is 'never'`。每個 token 每個 Engram 層要隨機讀 24 個 264 B 的 row，沒有 huge pages 時每個 row 都是一次 TLB miss。比較不同機器的 prefill 吞吐前先看這行 |
 
 Engram 只對新的 extend row 算（cached prefix 不會重查），所以它的成本跟「新 prefill token 數」成正比。`wkv` 是 157M 參數的 FP8 GEMM，每 token 約 0.31 GFLOP。
