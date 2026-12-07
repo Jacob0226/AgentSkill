@@ -1,10 +1,21 @@
 ---
 name: sglang-pr
-description: Write pull request descriptions for sgl-project/sglang in the Summary / Scope / Test plan format, each section capped at 100 words with the detail carried by tables. Use when opening, drafting, or rewriting an SGLang PR body, especially for AMD/ROCm performance work on MI355X.
+description: Shrink an sgl-project/sglang change to one must-have mechanism, self-review it, then write the PR description in the Summary / Scope / Test plan format, each section capped at 100 words with the detail carried by tables. Use when opening, splitting, drafting, or rewriting an SGLang PR or its body, especially for AMD/ROCm performance work on MI355X.
 ---
-# SGLang PR Description
+# SGLang PR
 
-Three sections, in this order: **Summary**, **Scope**, **Test plan**. Nothing else.
+## Before writing: shrink the change
+
+Reviewers judge the diff, not the description. Maintainers have asked for small, focused PRs that carry only must-have code: a large changeset is slow to review and CI cannot cover its lines. #52764, #52765 and #52766 were sent back for this. Do these steps before any description work.
+
+| Step | Rule |
+| --- | --- |
+| One mechanism per PR | If two changes could each ship alone and each has its own gain, they are two PRs. A Summary table with several independent rows is the sign to split |
+| Must-have only | Keep a hunk only if this PR's Test plan measures its gain, or another kept hunk needs it (correctness, a gate, a test). Drop opportunistic refactors and micro-cleanups, above all those that touch CUDA or shared code: #52766's merged RNG draws, lazy `BumpAllocator` and cached output init changed CUDA behaviour for no measured gain |
+| No dependency PRs in the branch | The reviewer sees the whole branch against `main`; "review the last two commits" does not shrink it. #52764 showed 16 files and +1,338 lines while its own change was 10 files and +635. Wait until the dependency merges, then open |
+| Self-review | Run the `sglang-pr-review` skill on `git diff upstream/main...HEAD` (and a Bugbot subagent). Fix every Must fix before `gh pr create` |
+
+Then write the description: three sections, in this order: **Summary**, **Scope**, **Test plan**. Nothing else.
 
 No `Changes` section. Summary already says what the change does; a file-by-file list only
 restates the diff the reviewer is about to read.
@@ -79,6 +90,7 @@ A measured win replaces the old path; it does not sit beside it behind a switch.
 | --- | --- |
 | The new path covers a shape or config | Take it unconditionally there; no flag |
 | The new path does not cover a shape or config (larger M, EP, other models, a build failure) | Keep the old code as the fallback, chosen by the shape or config check itself |
+| The new path is on by default and can fail at run time (a new collective, a graph-captured op) or changes numerics | Keep the old path reachable through a shape, config or capability check, or say in Scope why none is needed. #52764's k-pool TP split was default-on with no fallback, and the review asked what happens when its all-gather fails |
 | An upstream flag already gates this family of kernels | Reuse it; say so in Scope |
 | The user asks for a flag | Add it |
 
@@ -91,6 +103,8 @@ Each section's **prose** is capped at 100 words. Tables and code blocks do not c
 That cap is the format. A reviewer should get three short paragraphs and three tables, not
 three pages. When a section runs long the fix is to move detail into a table, not to shave
 words evenly off every sentence.
+
+The cap never licenses leaving a change out. Every behaviour change in the diff appears in Summary or its table: list the changed functions from `git diff upstream/main...HEAD` and check each one off. #52764's fused x projection, fused write kernel and topk unroll were in the diff but not in the description, and the review opened with that. If the list does not fit, the PR is too big; split it.
 
 ## What each section carries
 
@@ -114,6 +128,14 @@ Which hardware, model, and code path the change touches, what it is gated on, an
 explicitly — what keeps current behaviour. Reviewers approve narrow changes, so state the
 narrowness: other GPUs, other quantization paths, and ungated defaults all deserve a mention
 when they are untouched.
+
+Write Scope from the diff, not from intent. Before claiming "CUDA keeps `main`'s path", check the gate on every changed hunk in a file that also runs on CUDA, MI300 or NPU. Reviewers found this claim false six times in #52766 and three times in #52764:
+
+| Looks like a gate | Is not |
+| --- | --- |
+| `tensor.is_cuda`, `torch.cuda.*` | True on ROCm too |
+| A helper in shared code (`overlap_utils`, `schedule_batch`, spec utils, allocators) | Runs on every platform unless gated |
+| `_is_hip` for a path validated only on gfx950 | Also reaches MI300 (gfx942). Gate to what was tested: `is_gfx95_supported()` / `_use_aiter_gfx95` |
 
 ### Test plan
 
@@ -144,6 +166,25 @@ end-to-end item:
 
 Use `E2E: bench_serving` (or the benchmark's name) for fixed-length runs. With only one perf
 level, drop its sub-bullet and put the table straight under Perf.
+
+## Evidence must reach the changed path
+
+A reviewer asks of every claim: what can this run not show? Answer that before they do.
+
+| Case | Do |
+| --- | --- |
+| Each Summary row | Point to a run that executes that path. A row with no run behind it is dropped from Summary or measured |
+| Golden accept length (`SGLANG_SIMULATE_ACC_LEN`, AgentX golden AL) | It fixes how many draft tokens are accepted, so it cannot show a change in draft quality. On ROCm it also turns rejection sampling off, so `needs_draft_probs` is false and the sampling paths never run |
+| The change alters what the draft proposes (draft quantization, draft head, draft numerics) | Report the real mean accept length, baseline and this PR, and TPOT at real acceptance. A drop from 3.56 to 3.3 can erase a −5% TPOT gain (#52765) |
+| The gain exists only in a benchmark-only config (rejection sampling off, simulated acceptance) | Say so in Summary and Scope, or measure the default config (#52766's sharded verify) |
+| The path needs a minimum load (≥ TP requests, ≥ N tokens) | State the minimum and show a run above it |
+| A new persistent buffer, a weight kept in two copies, or a weight dtype change | Report bytes per rank at the benchmark and default `max_bs`, the KV-cache capacity change (`max_total_num_tokens` in the log), and peak load-time memory for any load-time requant |
+| A crash, hang or assertion during any test run | Report it, and root-cause it or reproduce it on the baseline. "This PR does not touch HiCache" is not evidence when the PR changes per-rank work (#52764) |
+| A threshold, cap or tile constant (48 rows, `num_warps=1`, 4096 elements) | Say what measurement picked it and on which GPU, or derive it from the shape |
+
+## Tests
+
+Every new kernel, and every new non-trivial path, has a registered test on the suite whose runner has the needed GPU (see `sglang-pr-review` for suites). Non-trivial paths include load-time requant or dequant, a new collective, a gate and its fallback, and buffer plumbing between steps. Test the boundaries: the row threshold, the cap, dtype casts, and graph capture when the path is captured. List the test files in the Accuracy table. #52765 shipped a Triton kernel, an FP8 head and an MXFP4 requant with no test and was asked for all of them.
 
 ## Long-context accuracy: run RULER, not only GSM8K
 
@@ -200,10 +241,14 @@ bash ~/SGLang-benchmarks/tools/ruler_ab_1117.sh 4,5,6,7 30200 <out>/pr <PR tree>
   point. **Name the statistic in the table header**, never a bare "TTFT": `bench_serving`
   prints mean, median and P99 for each, and they diverge — one GLM-5.2 run at i8k/conc4 reads
   492.08 mean against 389.20 median TTFT, so an unlabelled column is unreproducible.
-- Always include accuracy, with the caveat: "GSM8K 0.933 → 0.927, single scoring pass each —
-  within what one pass resolves." A small accuracy move that goes unmentioned reads as hidden.
+- Always include accuracy. A small accuracy move that goes unmentioned reads as hidden.
   On long-context models, accuracy means GSM8K **and** RULER at 32K / 128K (see above), plus
   RULER2 at 300K / 640K when the change touches a path past 262,144 tokens.
+- One GSM8K pass with the caveat "single scoring pass each — within what one pass resolves" is
+  enough only when the change cannot alter numerics (scheduling, copies, launch counts). When
+  it changes numerics (quantization, dequantization, a lower-precision draft, a fused kernel that
+  reorders math), run at least three passes on each side and report the spread, plus RULER.
+  #52765 reported 97.19% → 96.66% from one pass and was asked for more passes and an ablation.
 - Explain a trend when the table shows one — e.g. a per-forward saving grows with concurrency
   because deeper queues wait behind more forwards. One sentence, inside the word budget.
 - If the change fixes a regression, link the PR that introduced it.
@@ -281,6 +326,8 @@ cd ~/PR/sglang
 git fetch upstream main
 git worktree add -b jacob/<topic> ~/PR/wt-<topic> upstream/main
 ```
+
+Before pushing, self-review the full branch diff with the `sglang-pr-review` skill and fix every Must fix. Check the size: `git diff --stat upstream/main...HEAD` should show one mechanism and its tests; if it shows more, split it first.
 
 Commit with the identity explicitly, since a fresh worktree inherits no local git config and
 `~/.gitconfig` may be unset. Pass it per-command rather than writing config:
