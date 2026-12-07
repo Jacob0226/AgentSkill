@@ -139,8 +139,13 @@ Write Scope from the diff, not from intent. Before claiming "CUDA keeps `main`'s
 
 ### Test plan
 
-Name the exact base first, or the numbers mean nothing: the docker image tag and the PR stack
-applied on top of it. Then state which **single variable** separates the two builds.
+Name the exact base first, or the numbers mean nothing: the docker image tag and the `main`
+commit. Then state which **single variable** separates the two builds.
+
+**Measure on plain `main`.** Do not build the baseline on open PRs, even when you list them: a
+reviewer cannot rebuild the stack and cannot tell whether the gain holds on `main`. #51128 was
+measured on nine open PRs and HaiShaw asked for a remeasure on `main` or a split. If the gain only
+shows with an open PR (sglang or aiter) underneath, wait until that PR merges.
 
 Then the results, as bullet items in this order: **Accuracy first, then Perf**. A speedup means
 nothing until the reviewer knows the output did not change. Inside Perf, the **kernel level
@@ -231,8 +236,8 @@ bash ~/SGLang-benchmarks/tools/ruler_ab_1117.sh 4,5,6,7 30200 <out>/pr <PR tree>
   makes every later edit rewrap the whole paragraph. This applies to the PR body and to
   comments; the commit message still wraps at 72.
 - **Measured numbers, never adjectives.** "163.5 → 136.6 ms", not "significantly faster".
-- **One variable.** Both builds share an image, a model, a TP, and a PR stack; say so. If
-  anything else moved, the table is not evidence.
+- **One variable.** Both builds share an image, a model, a TP, and the same `main` commit; say
+  so. If anything else moved, the table is not evidence.
 - **Never write "arm".** Trial jargon for "one side of the comparison"; nobody in the repo uses
   it. Say "baseline" and "this PR", and head the column `Build`, `Variant` or `Case`.
 - **Name the thing.** The kernel symbol, the tuning key, the env var — a reviewer greps for it.
@@ -279,7 +284,7 @@ gfx95 (MI355X) chunked prefill, gated on `SGLANG_EXACT_CHUNK_FILL` **and** gfx95
 
 ## Test plan
 
-Baseline `rocm/sgl-dev:v0.5.15.post1-rocm720-mi35x-20260714` plus six AMD PRs (#30519, #30575, #30715, #30808, #31323, #31324); this PR adds ROCm/aiter#4453. GLM-5.2-MXFP4, MI355X TP4, in8192 / out1024.
+Baseline `rocm/sgl-dev:v0.5.15.post1-rocm720-mi35x-20260714` with SGLang `main` `3f2a9c1e07`; this PR is the only change. GLM-5.2-MXFP4, MI355X TP4, in8192 / out1024.
 
 * Accuracy
 
