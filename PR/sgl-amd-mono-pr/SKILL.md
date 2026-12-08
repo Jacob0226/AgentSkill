@@ -70,7 +70,18 @@ One bullet or one short subsection per change, by file, saying *what changes in 
 | Kernel change | Whether any value changes. "Bitwise equal to `main`" is a claim to prove in Accuracy Tests. |
 | Scratch / layout change | Bytes, and what it costs in KV-pool tokens if it moves free memory (#62) |
 | Fault-injection site numbers | Whether `SGLANG_AMD_MONO_FAULT_INJECT`'s site numbers move |
-| Test changes | Which test, and its negative control: "with X broken, the check fails" (#62, #60) |
+| A new launch, or new waits on another workgroup or GPU | Its fail-stop (below) |
+| Test changes | Which test, and its negative control: "with X broken, the check fails" (#62, #60). A test that finds a bug only by its fault also compares the values (#97: a torch top-k against the selected pools) |
+| A new config path (state dtype, checkpoint, launch kind) | A `test/e2e` case that serves it. The code owner breaks the path's selection and expects a test to fail: in #141 `_build` never picking the bf16 build still passed every unit test |
+
+**Fail-stop for every new launch.** AGENTS.md's invariant: every wait on another workgroup or GPU runs inside the guard (`common.guard`), with a deadline below SGLang's watchdog, and a failed wait flags every peer and stops the launch on every rank. The code owner requests changes when a launch has none (#186: `TestMonokernelFault` served only the narrow launches). Give each new launch:
+
+| Item | Say |
+| --- | --- |
+| Guard | The kernel body inside `guard.scope(guard.Guard(...))`, the host writing the deadline into the epoch buffer, and the fault site and `after` in the build key (`key_tuple` of the build's arguments) |
+| Test | A `test/e2e` case with `SGLANG_AMD_MONO_FAULT_INJECT=rank:site:after` on a server that runs the launch (its flags, enough requests to reach it: #186's wide launch needs at least 3), `--watchdog-timeout 20`; every rank stops, no token of the failed step reaches the client, and the only faults are at `0x0` |
+| Site | A launch every step runs, past the warmup and graph-capture launches (`after`). GLM-5.3-Flash's layer 3 is a DSA layer, so a wide step's first launch is seam `a`; the KDA `t1=0` build runs only at warmup, and a stall there never fires (#186's first try) |
+| Cost | The guard adds a deadline check to every wait: time the launches before and after (#186's wide launches: +0–3% a launch) and re-measure the speed rows if it moves them |
 | New model | Its `.github/CODEOWNERS` line and README row |
 
 ### Accuracy Tests
@@ -85,7 +96,9 @@ The template asks for results **with the monokernels on and off, on the same ser
 | Task accuracy | GSM8K (or the model's eval) on vs off, same flags, with spec accept length if MTP |
 | Long-context accuracy | RULER2 NIAH at 640K on vs off: `mv_niah_basic` × 20 and `mv_niah_hard` × 100 (below). Required next to GSM8K, never instead of it |
 
-State a small accuracy move instead of hiding it: "0.912 on vs 0.907 off, one scoring pass each".
+State a small accuracy move instead of hiding it: "0.912 on vs 0.907 off, one scoring pass each". When the interval spans 0, write "no difference resolved", never "does not change" (#141: 640K `mv_niah_hard` at [−12.1, +6.1] points).
+
+A new config path (#141's bf16 state) also gives one `SGLANG_AMD_MONO_CHECK=1` run on that config: the spec's `Numerics` bounds were measured on the old one. For long-horizon correctness the code owner has asked for AIME (25 + 26) and GPQA next to GSM8K (#100; #71's review ran AIME at 4 samples a problem, paired by problem); `run-ci-extra` adds GPQA in CI.
 
 An accuracy run or e2e test counts only for the steps that reach the kernel. Rows a step = requests × draft tokens (MTP3: 4, MTP5: 6), so with a largest width of 8, MTP3 runs 2 requests at a time and MTP5 runs 1. At 12 requests, #71's `TestMonokernelMtp` put about 14% of the verify work on the kernel, and its accept-length bound could not fail (the code owner's request 2). Say what share of the steps ran the kernel, and make each bound one that fails when the kernel path breaks.
 
@@ -126,6 +139,12 @@ The template asks for **per-user decode, on and off, including past the largest 
 | Kernel only | `test/kernels/<model>/time_layers.py --kind <kind> --rows ...`, µs a launch, `main` → this PR |
 
 Say the run-to-run spread when it is comparable to the gain ("c1 screens at 900 s move by several percent between identical runs", #56).
+
+Give the covered widths, not only the control point: #141's body had concurrency 16 only, and the code owner asked for off → on at concurrency 1 and 4 too.
+
+**Say the acceptance in the prose.** When the speed runs use golden acceptance (`SGLANG_SIMULATE_ACC_LEN=3.56`, `SGLANG_SIMULATE_ACC_METHOD=match-expected`), say so in the Speed Tests text next to the tables, not only in the command block, and say the accuracy runs use real acceptance (#186).
+
+**Explain every difference between columns.** One MTP depth for every column of a table, or a sentence why not: in #268, off at MTP5 against on at MTP3, at one concurrency only, drew "is it a typo or designed?"
 
 **AgentX.** The code owner (`@jhinpan`) reruns AgentX tables and asks for everything below when it is missing (#71, both reviews):
 
@@ -170,6 +189,9 @@ Copy the template's five items. Tick what holds; for an unticked item say why in
 - **Arrows read old → new** (`main` → this PR, off → on), as every merged PR here does.
 - **No new env flag per optimization.** A verified faster path replaces the old one; the shape or config check picks the fallback.
 - **One change per PR.** A fix that does not need the feature (#71's decode fault past 262,144 tokens) goes in its own `[Fix]` PR, merged first (#97).
+- **Only what the server builds.** A large diff draws "trim it to the necessary changes or split it" (#186). Remove the dev toggles, A/B switches and kernel variants the server never builds before asking for review.
+- **A Fix PR's Motivation says what users saw,** wrong tokens with no fault included: #97's reviewer asked to add that `main` scored 0.673 at 300K without an error.
+- **A compiler workaround links its issue** (FlyDSL, LLVM) in the code comment, so that a maintainer knows when to remove it (#97).
 - **Test on upstream SGLang.** Name the commit, and each open SGLang PR the change needs; a stack of unrelated AMD PRs is not a setup the code owner can rerun.
 - **Refuse at startup.** A server setting the monokernel cannot run is a config disable reason (glm53_flash: `_config_disable_reasons` in `spec.py`), with a unit test, not an error at the first step.
 - **Read declared SGLang attributes directly.** When SGLang declares one with a default, `getattr(x, "name", None)` hides a rename that `SGLANG_READS` would catch.
@@ -229,7 +251,17 @@ $GH pr create --repo sgl-project/sgl-amd-mono --draft --base main \
     --head Jacob0226:jacob/<topic> --title "[Feat] [MI355X] <scope>: ..." --body-file /tmp/body.md
 ```
 
-CI is GitHub-hosted only: `lint` (pre-commit on all files) and `Check PR title`. No GPU tests run in CI, so the Accuracy and Speed sections are the only evidence a reviewer gets. Then ask the model's code owner from `.github/CODEOWNERS` to review (glm53 and glm53_flash: `@jhinpan`). Merge is "Squash and merge".
+Mark the PR ready (`$GH pr ready <N> -R sgl-project/sgl-amd-mono`) before asking the model's code owner from `.github/CODEOWNERS` to review (glm53 and glm53_flash: `@jhinpan`): a draft reads as not done (#268: "I thought it's a draft PR"). Merge is "Squash and merge", after CI is green (#188's approval waited for it).
+
+CI (`scripts/ci/README.md`):
+
+| Check | Say |
+| --- | --- |
+| GitHub-hosted | `lint` (pre-commit on all files), `Check PR title`, and `static-checks` (`test/unit` against the newest ROCm image's SGLang) |
+| `AMD PR test` | GPU tests on CI nodes, after a maintainer adds `run-ci` (`run-ci-extra` adds GPQA, for attention, KV cache or long-sequence changes). The code owner approves only once it has run at the head (#141) |
+| Base-branch scripts | The CI's scripts and `scripts/ci/models.py` come from the base branch, so a new kernel test file or model entry runs only after merge. Give its results by hand and say so (#186: the code owner ran the new kernel test himself) |
+| Speed gate | Median TPOT more than 5% worse than the base at a covered concurrency fails. When the gate serves a config the change does not touch (#141: `ARGS` keeps the f32 state), say so and that its `Speed gain` row will not move; add the `models.py` entry that gates the new path as a follow-up |
+| Red check | Give each failure's root cause: one also red on `main` or on other PRs from the same image date is not this PR's |
 
 ## Tests
 
