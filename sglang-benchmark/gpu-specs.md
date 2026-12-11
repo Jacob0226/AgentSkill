@@ -73,7 +73,7 @@ Infinity-Cache bandwidth, not HBM bandwidth — see
 | KV Cache Advantage | More HBM (288 GB) | Higher compute density |
 | Attention Backend | tilelang (NSA) | trtllm (NSA) |
 | MoE Backend | aiter / CK | flashinfer_trtllm |
-| AllReduce | ROCM_QUICK_REDUCE (INT4) | flashinfer allreduce fusion |
+| AllReduce | ROCM_QUICK_REDUCE (NONE; InferenceX forbids INT4) | flashinfer allreduce fusion |
 
 ### SGLang Implications
 

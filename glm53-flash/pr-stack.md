@@ -149,7 +149,7 @@ monokernel 只在下面條件都成立時接手，否則 server log 會印 `mono
 | `AITER_CONFIG_FMOE` | MoE CSV | 見上 |
 | `HSA_NO_SCRATCH_RECLAIM` | — | 維持 image 預設 `1`，不要改 |
 
-**server flag / driver 參數。** `--conc 64 --mtp-steps 5 --dsa-backend triton --mamba-ratio 0.5 --hicache-size 216 --hicache-io kernel`。BCG 的 `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 2560`、INT4 quick-reduce 已經寫在 recipe 裡。recipe 的 `--kv-cache-dtype fp8_e4m3` 靠 #48806 才能配 Triton DSA（見「FP8 KV」）。monokernel 的 `--enable-amd-monokernel` 要另外加，而且要配 BF16 KV、不開 HiCache。
+**server flag / driver 參數。** `--conc 64 --mtp-steps 5 --dsa-backend triton --mamba-ratio 0.5 --hicache-size 216 --hicache-io kernel`。BCG 的 `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 2560` 已經寫在 recipe 裡。quick-reduce 一律用 `NONE`（recipe 預設 `QUICK_REDUCE_QUANT=NONE`）：InferenceX 禁止 INT4。11/18–11/27 的 1118 image 結果都是 INT4 跑的，c64 因此高約 14%（12/10 同 stack A/B：INT4 84.0 vs NONE 73.7），不能拿來和現在的點比。recipe 的 `--kv-cache-dtype fp8_e4m3` 靠 #48806 才能配 Triton DSA（見「FP8 KV」）。monokernel 的 `--enable-amd-monokernel` 要另外加，而且要配 BF16 KV、不開 HiCache。
 
 ## B200 對照
 

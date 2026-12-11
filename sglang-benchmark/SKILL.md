@@ -172,7 +172,8 @@ Two primary platforms. For detailed specs see [gpu-specs.md](gpu-specs.md).
 - `--nsa-prefill-backend tilelang --nsa-decode-backend tilelang`
 - `--disable-shared-experts-fusion` (only for the MoE half of dual-stream; it
   costs 0.76 ms TPOT at conc64, where the MXFP4 MoE kernels already saturate)
-- Env: `SGLANG_ROCM_FUSED_DECODE_MLA=0`, `ROCM_QUICK_REDUCE_QUANTIZATION=INT4`
+- Env: `SGLANG_ROCM_FUSED_DECODE_MLA=0`, `ROCM_QUICK_REDUCE_QUANTIZATION=NONE`
+  (InferenceX forbids INT4 quick-reduce; ROCm needs an explicit `NONE`, unset is not enough)
 
 **B200 (CUDA)**:
 - `--quantization fp8 --attention-backend nsa`
@@ -432,6 +433,6 @@ Sanity check via traces: alt-stream first-kernel start time — Baseline `t=50.7
 |----------|-------|---------|
 | `SAFETENSORS_FAST_GPU` | `1` | Fast GPU safetensors loading |
 | `SGLANG_ROCM_FUSED_DECODE_MLA` | `0` | Disable fused decode MLA on ROCm |
-| `ROCM_QUICK_REDUCE_QUANTIZATION` | `INT4` | AllReduce quantization for ROCm |
+| `ROCM_QUICK_REDUCE_QUANTIZATION` | `NONE` | AllReduce quantization for ROCm; InferenceX forbids `INT4` |
 | `SGLANG_TORCH_PROFILER_DIR` | `$LOG_DIR` | Where profiler traces are saved |
 | `SGL_ENABLE_JIT_DEEPGEMM` | `1` | JIT DeepGEMM for NVIDIA GLM-5 |
