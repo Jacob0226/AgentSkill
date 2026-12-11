@@ -1,10 +1,47 @@
 # PR stack（MI355X 重跑 benchmark 前必讀）
 
-最後更新：2026-11-07（台灣時間）；11/17 把 #44661 從 stack 拿掉（見「從 stack 拿掉的」）。「狀態」與「能不能套」是當天查的，重跑前先照最後的「重跑前檢查」更新一次。
+最後更新：2026-12-11（台灣時間），加上 1209 image 的 stack；11/17 把 #44661 從 stack 拿掉（見「從 stack 拿掉的」）。下面 1106 image 的表是 11/07 查的，「狀態」與「能不能套」重跑前先照最後的「重跑前檢查」更新一次。
 
 MI355X 的數字來自四層：**image、自己疊的 sglang PR stack、monokernel（sgl-amd-mono）版本、手動步驟（env、CSV、server flag）**。漏掉任何一層，結果就跟之前的報告對不上。**把 PR 套進 tree 不等於它會生效**：很多 PR 要 env、server flag 或特定條件才會跑到，見「每個 PR 怎麼啟用」。B200 用 stock image，沒有 PR stack。
 
-## 目前基準：1106 image
+## 最新：1209 image（12/10）
+
+| 項目 | 值 |
+|---|---|
+| Image | `rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261209`：sglang `03f956eadd`、aiter `09497204a`、sgl-amd-mono `db7d660`（含 mono#189）、FlyDSL 0.5.0。container `jacchang_img1209`（node 149） |
+| sglang stack | `~/PR/wt-prstack-img1209`，HEAD `cfeb9799eb`，在 `03f956eadd` 上依序：`b9de497c6b` #48806（完整 PR diff，含 #41615）、`c141bf066b` #51128、`8271ede98a` #52764、`6327ba14d5` #52765、`dbf8caf756` #53959、`cfeb9799eb` fixup（見下面的解衝突） |
+| mono | `/shared_nfs/jacchang/exp/mono-img1209-186x268`，HEAD `5bfcd6c`：image 的 `db7d660` merge `0107fa5`（mono#186 wide launch + #268 block-FP8 narrow launch），沒有衝突。12/03 base 的舊 `mono-186x268` 沒有 #189，不要再用 |
+| 設定 | Quark MXFP4、FP8 KV、BF16 KDA state（`--mamba-ssm-dtype bfloat16`）、EP1、Triton DSA、quick-reduce `NONE`、golden AL（MTP3 3.00 / MTP5 3.60）。conc 1–8：MTP3 + narrow monokernel、ReplaySSM 關；conc 16–32：MTP5 + wide monokernel + ReplaySSM；conc 64：MTP5、不開 monokernel、HiCache 216 |
+| monokernel + FP8 KV | 這套 mono 在 FP8 KV 下會接手 target model（log：`monokernel glm53_flash_hip on gfx950: widths [4, 8, 12, 16, 24]`，wide 是 6–192）。NextN draft 印 `has no spec for ['Glm5NextForConditionalGenerationNextN'] ... the normal forward` 是正常的。下面「Monokernel」的條件表（只收 BF16 KV）是 1106 image 的 mono |
+| 驗證 | `chk_img1209.sh`（3 個 unit test + check_layer rows 4/8/16 `--verify 4`）：CHECK_OK。`gsm8k_img1209.sh`（MTP5、wide monokernel、ReplaySSM）：**96.21%**，accept len 3.52 |
+| 結果 | `/home/jacchang/glm53flash-agentx-fp4-1210.csv` 的 `glm53flash-agentic-fp4-mi355x-sglang-tp4-img1209-prstack-mono186-268-1210`：P90 int c1 691.1 / c4 528.3 / c8 400.5 / c16 305.7 / c32 187.8 / c64 73.7。工具 `/shared_nfs/jacchang/glm53flash_fp8/ax1210.sh`、`ax1210_lane.sh`（輸出 `/shared_nfs/jacchang/agentx_1210_img1209`） |
+
+1209 stack 的解衝突（git 不會全部標出來，重建時照做）：
+
+| 檔案 | 衝突 | 怎麼解 |
+|---|---|---|
+| `glm5_next.py` | #52764 和 #52765 的 import 相鄰 | 聯集：`Fp8Config, Fp8LinearMethod`、fp8_utils 的 import、`UnquantizedLinearMethod` |
+| `glm5_next_nextn.py` | main 把 `_use_aiter_gfx95` 從 `deepseek_common.utils` 拿掉 | 改從 `sglang.srt.models.glm5_next` import `_use_aiter_gfx95`、`_dsa_qproj_to_bf16` |
+| `glm5_next_nextn.py` | **語意衝突**：#52764、#52765 各自定義一個 `post_load_weights`，合起來後面的會蓋掉前面的 | 合成一個：`super().post_load_weights(...)` → `if _use_aiter_gfx95: _dsa_qproj_to_bf16(self)` → `self._refresh_fp8_lm_head()`。12/10 兩個 PR 都把它移到 `__init__` 後面（#52764 `d25e35676a`、#52765 `d9d6f2b472`），之後不管先 merge 哪個都會變成看得到的衝突 |
+| `deepseek_nextn.py` | import 相鄰 | `fused_eh_norm, fused_eh_norm_triton` 和 `is_deepseek_dsa` 都留 |
+| `dsa_indexer_kpool.py` | #52764 的 TP split 和 #53959 的 grouped persistent schedule 改同一段 | 先走 TP split（傳 `forward_batch=forward_batch, layer_id=layer_id`），否則走 #53959 的 `mqa_schedule, mqa_waves_per_eu`。`_get_topk_paged_tp_split` 加 `forward_batch, layer_id` 參數，每個 rank 的 `rank_lens` 在 gfx950 且 `next_n > 1` 時用 `grouped_logits_persistent_schedule` |
+| `test_dsa_kpool_indexer_tp_split.py` | 跟著上一列 | `_split_topk` 建 `SimpleNamespace(forward_mode=mode)` 傳 `forward_batch`、`layer_id=0` |
+| `dsa_backend.py` | **git 不會標**：main 把 `max_context_len` 改名成 `max_kv_len`，#52764 還用舊名，decode graph capture 時 `AttributeError: ... 'max_context_len'` | 改成 `max_kv_len=self.max_kv_len`（`cfeb9799eb`） |
+
+## 之前：1118 image（11/19）
+
+結果都是 INT4 quick-reduce 跑的（見「server flag / driver 參數」），不能跟 1209 之後的點比。
+
+| 項目 | 值 |
+|---|---|
+| Image | `rocm/sgl-dev:v0.5.23-rocm10-mi35x-20261118`：sglang `3a41a59919`、aiter `581579ab5`（含 aiter#6435 的 `glm53flash_fp4_tuned_fmoe.csv`，預設會載入，不用設 `AITER_CONFIG_*`）、sgl-amd-mono `a04ceab`、FlyDSL 0.4.2。有 #49886，recipe 會自動加 `--hybrid-cache-checkpoints-level 3` |
+| sglang stack | `~/PR/wt-glm53-1119-prstack-img1118-v2`，branch `glm53-prstack-3a41a59919-v2`，HEAD `407f8a0c64`：#48806（完整 PR diff，含 #41615 和 `a959ff4ef9`）、#41871、#38764、#44416、#44417、#46808、#44659、#48875、#49036（只取 `ea980f38a9`）、#51126、#51127、#51128；#44415 的 diff 已經在 tree 裡。**不含 #44661**。v1（`-img1118`，#48806 只有 2 個 commit）不要用 |
+| mono | `/shared_nfs/jacchang/exp/sgl-amd-mono-1119-a04ceab-pr141`，HEAD `a4d961c`（`a04ceab` + mono#141，BF16 KDA state 才能開 monokernel） |
+| aiter#8006 | CSV only：`/shared_nfs/jacchang/agentx_1119_img1118/aiter8006.patch` 套進 container 的 `/sgl-workspace/aiter` |
+| KDA state | BF16（recipe 預設 `MAMBA_SSM_DTYPE=bfloat16`）；stock image 要設 `float32` |
+| 結果 | 第 17.11 節（`GLM53-Flash-MI355X-P90-decode-bs6-bs16-1111.md`），工具 `tools/{mk,agentx,gsm8k,driver}_img1118_1119.sh` |
+
+## 之前的基準：1106 image
 
 | 項目 | 值 |
 |---|---|
@@ -72,6 +109,8 @@ FP8 KV 的 device KV 是 23,792,128 tokens，BF16 是 12,267,264（同樣 132.84
 | sglang #44661（Raiden-Makoto，11/17 拿掉） | KPool Hadamard + FP8 quant 融合（ITL −0.43%），env `SGLANG_DSA_FUSE_HADAMARD_QUANT=1` | **跟 #44417 疊在一起會讓 MTP verify 的 indexer query 轉兩次 Hadamard**（#44417 的 `_get_q_k_fused_x_proj` 一律 rotate，#44661 的 `fused_hadamard_act_quant` 再轉一次），indexer 分數變成 q·Hk。GSM8K 看不出來，長 context 全錯：11/12 needle 125K 0/20；11/17 RULER 128K 的 NIAH 幾乎全 0。**不要再疊，也不要設這個 env** |
 | sglang #42020（stale bot 10/25 關閉） | FFN all-reduce + `hc_post` 融合，env `SGLANG_ROCM_FUSED_AR_MHC_POST=1` | 這個 env 在新 stack 沒有作用，不用再設 |
 | `f0a7a579d5`（內部 commit，沒有 PR） | 讓 #41615 的 Triton sparse MLA 接受 FP8 e4m3 KV | 被 #48806 取代，不要再疊 |
+| sglang #48303（12/08 closed，沒 merge） | causal-conv prefill tile + mHC pre `hc_fn` 在載入時先 pack（ITL −0.3%） | 已關閉，以後不用管，也不用疊 |
+| sglang #47336（12/05 closed，沒 merge） | 登記 env `AITER_MXFP4_INTERMEDIATE` 並限定 GLM-5.3-Flash | 已關閉，以後不用管，也不設這個 env |
 
 **FP8 KV。** 有 #48806 之後，recipe 寫死的 `--kv-cache-dtype fp8_e4m3` 配 driver 的 `--dsa-backend triton` 可以直接跑。要 BF16 KV 時（例如開 monokernel，或沒開 HiCache 的 conc），從 driver 多傳 `--server-arg --kv-cache-dtype --server-arg bfloat16`（額外參數接在 recipe 後面，後出現的生效）。
 
@@ -149,7 +188,7 @@ monokernel 只在下面條件都成立時接手，否則 server log 會印 `mono
 | `AITER_CONFIG_FMOE` | MoE CSV | 見上 |
 | `HSA_NO_SCRATCH_RECLAIM` | — | 維持 image 預設 `1`，不要改 |
 
-**server flag / driver 參數。** `--conc 64 --mtp-steps 5 --dsa-backend triton --mamba-ratio 0.5 --hicache-size 216 --hicache-io kernel`。BCG 的 `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 2560` 已經寫在 recipe 裡。quick-reduce 一律用 `NONE`（recipe 預設 `QUICK_REDUCE_QUANT=NONE`）：InferenceX 禁止 INT4。11/18–11/27 的 1118 image 結果都是 INT4 跑的，c64 因此高約 14%（12/10 同 stack A/B：INT4 84.0 vs NONE 73.7），不能拿來和現在的點比。recipe 的 `--kv-cache-dtype fp8_e4m3` 靠 #48806 才能配 Triton DSA（見「FP8 KV」）。monokernel 的 `--enable-amd-monokernel` 要另外加，而且要配 BF16 KV、不開 HiCache。
+**server flag / driver 參數。** `--conc 64 --mtp-steps 5 --dsa-backend triton --mamba-ratio 0.5 --hicache-size 216 --hicache-io kernel`。BCG 的 `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 2560` 已經寫在 recipe 裡。quick-reduce 一律用 `NONE`（recipe 預設 `QUICK_REDUCE_QUANT=NONE`）：InferenceX 禁止 INT4。11/18–11/27 的 1118 image 結果都是 INT4 跑的，c64 因此高約 14%（12/10 同 stack A/B：INT4 84.0 vs NONE 73.7），不能拿來和現在的點比。recipe 的 `--kv-cache-dtype fp8_e4m3` 靠 #48806 才能配 Triton DSA（見「FP8 KV」）。monokernel 的 `--enable-amd-monokernel` 要另外加，不能開 HiCache；1106 image 的 mono 還要配 BF16 KV，1209 stack 的 mono（`5bfcd6c`）可以用 FP8 KV。
 
 ## B200 對照
 
