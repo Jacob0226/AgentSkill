@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Hold two exclusive GPU nodes on weekday mornings.
+"""Hold three exclusive GPU nodes on weekday mornings.
 
-Each Monday–Friday at 07:00 Asia/Taipei, two 17h allocations start. They end
+Each Monday–Friday at 07:00 Asia/Taipei, three 17h allocations start. They end
 at 00:00 the next calendar day. Nothing new starts Saturday or Sunday.
 
 Cluster clock is UTC. 07:00 Taipei is 23:00 UTC the previous day.
@@ -29,12 +29,13 @@ ACCOUNT = "amd-aifw-sglang-v2"
 QOS = "amd-aifw-sglang-v2-qos"
 PARTITION = "amd-aifw-sglang-v2"
 GPUS = "8"
-NODES = 2
+NODES = 3
 START_HOUR = 7
 WALL = timedelta(hours=17)
 MIN_WALL = timedelta(minutes=30)
 
 LOG = os.path.expanduser("~/hold-chain.log")
+SKIP_FILE = os.path.expanduser("~/AgentSkill/reserve-crusoe/skip-dates.txt")
 NAME_RE = re.compile(
     rf"^{re.escape(NAME_BASE)}_(\d{{8}})(?:_([a-z])|([a-z]))?$"
 )
@@ -96,7 +97,26 @@ def week_monday(day):
     return at_start_hour(monday)
 
 
-def weekday_windows(now, through):
+def skip_dates():
+    """Taipei dates listed in skip-dates.txt, one YYYY-MM-DD per line.
+
+    Blank lines and lines starting with # are ignored. A listed weekday is not
+    booked. The file is read on every run, including the Sunday timer.
+    """
+    dates = set()
+    try:
+        lines = open(SKIP_FILE, encoding="utf-8")
+    except FileNotFoundError:
+        return dates
+    with lines:
+        for raw in lines:
+            line = raw.split("#", 1)[0].strip()
+            if line:
+                dates.add(line)
+    return dates
+
+
+def weekday_windows(now, through, skip=()):
     """(start, end) in Taipei for each Mon–Fri 07:00 window still open."""
     if now.isoweekday() <= 5:
         first = week_monday(now)
@@ -108,7 +128,7 @@ def weekday_windows(now, through):
     start = first
     while start <= last:
         end = start + WALL
-        if start.isoweekday() <= 5 and end > now:
+        if start.isoweekday() <= 5 and end > now and start.strftime("%Y-%m-%d") not in skip:
             yield start, end
         start += timedelta(days=1)
 
@@ -389,7 +409,7 @@ def ensure_current(jobs, start, end, now):
                 return
             spans.append((moment, end_utc))
         return
-    log("current window already has two nodes through midnight")
+    log("current window already has three nodes through midnight")
 
 
 def main():
@@ -411,7 +431,10 @@ def main():
         through = datetime.strptime(args.through, "%Y-%m-%d").replace(tzinfo=TPE)
 
     jobs = list_hold_jobs()
-    windows = list(weekday_windows(now, through))
+    skip = skip_dates()
+    if skip:
+        log(f"skip dates: {', '.join(sorted(skip))}")
+    windows = list(weekday_windows(now, through, skip))
     log(
         "hold jobs: "
         + ", ".join(f"{job['id']} {job['name']} {job['state']}" for job in jobs)

@@ -1,0 +1,7 @@
+# Taipei dates to skip, one YYYY-MM-DD per line. Blank lines and # comments are ignored.
+# 2026-12-11: replaced by 24h holds Jacob_GLM_hold_n150 / n152 / n153 submitted 12-11 00:05.
+2026-12-11
+# 2026-12-14 to 2026-12-16: on leave, do not book nodes.
+2026-12-14
+2026-12-15
+2026-12-16
