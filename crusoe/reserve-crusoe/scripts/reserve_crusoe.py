@@ -35,7 +35,7 @@ WALL = timedelta(hours=17)
 MIN_WALL = timedelta(minutes=30)
 
 LOG = os.path.expanduser("~/hold-chain.log")
-SKIP_FILE = os.path.expanduser("~/AgentSkill/reserve-crusoe/skip-dates.txt")
+SKIP_FILE = os.path.expanduser("~/AgentSkill/crusoe/reserve-crusoe/skip-dates.txt")
 NAME_RE = re.compile(
     rf"^{re.escape(NAME_BASE)}_(\d{{8}})(?:_([a-z])|([a-z]))?$"
 )

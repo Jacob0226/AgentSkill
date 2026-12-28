@@ -29,4 +29,5 @@ This creates symlinks from `~/.cursor/skills/<skill-name>` to the corresponding 
 | `monokernel-dev` | Build or extend an sgl-amd-mono monokernel: scoping, precedents, the verification gate ladder (layer correctness, long context, microbench, GSM8K, AgentX), profiling, pitfalls; plus a GLM-5.3-Flash MTP case study and a guide for directing the agent. Tested only with Claude Opus 5.5 (High) |
 | `optimize-agentic` | Optimize AgentX P90 interactivity: find the decode batch and the decode vs prefill-stall split of the requests that set P90 (`tools/agentic_tail.py`), then pick what to profile (in Chinese) |
 | `standup-meeting` | Write daily standup notes (Last day / Today, grouped by ticket ID) |
-| `reserve-crusoe` | Reserve 3 exclusive 8-GPU nodes on Crusoe amd-aifw-sglang, Mon–Fri 04:00–00:00 Asia/Taipei (20h) |
+| `crusoe/reserve-crusoe` | Reserve 3 exclusive 8-GPU nodes on Crusoe amd-aifw-sglang-v2, Mon–Fri 07:00–00:00 Asia/Taipei (17h); a Sunday timer on `crsuse2-slog-006` books the coming week |
+| `crusoe/crusoe-login-node` | Keep heavy work (trace parsing, large Python analysis, builds) off the Crusoe login nodes, which give each user 1 CPU and 4 GiB shared with the Cursor server; run it on a held compute node via `spur exec` |

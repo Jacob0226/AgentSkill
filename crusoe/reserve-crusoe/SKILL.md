@@ -33,11 +33,11 @@ The batch script sleeps until 00:00 Taipei of that window and then exits. `--tim
 Do not hand-write `sbatch`. From any cwd:
 
 ```bash
-python3 ~/AgentSkill/reserve-crusoe/scripts/reserve_crusoe.py
+python3 ~/AgentSkill/crusoe/reserve-crusoe/scripts/reserve_crusoe.py
 ```
 
 - No dates: cover weekday windows still open through Friday of this week. On Saturday or Sunday, cover next Monday–Friday.
-- Skip dates: `reserve-crusoe/skip-dates.txt`, one `YYYY-MM-DD` per line (blank lines and `#` comments ignored). A listed weekday is not booked. The Sunday timer reads this file, so a date stays skipped on later weeks until the line is removed.
+- Skip dates: `crusoe/reserve-crusoe/skip-dates.txt`, one `YYYY-MM-DD` per line (blank lines and `#` comments ignored). A listed weekday is not booked. The Sunday timer reads this file, so a date stays skipped on later weeks until the line is removed.
 - Every Sunday 08:00 Asia/Taipei a user timer on `crsuse2-slog-006` runs this script with no arguments, which books the coming Monday–Friday. Units: `~/.config/systemd/user/reserve-crusoe.timer` and `.service`. `~/.config` is shared by all login nodes, so the timer is enabled everywhere; the service has `ConditionHost=crsuse2-slog-006` so only 006 submits (on 11/22 both 006 and 007 fired in the same second and booked every day twice). Keep that line. Leave it alone unless the user asks to change the schedule. Do not submit that week a second time by hand after the timer has run.
 - A later end date: add `--through YYYY-MM-DD` (Taipei date, inclusive).
 - Preview: `--dry-run`.
