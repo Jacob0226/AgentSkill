@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Hold three exclusive GPU nodes on weekday mornings.
+"""Hold three exclusive GPU nodes across the workweek in two blocks.
 
-Each Monday–Friday at 07:00 Asia/Taipei, three 17h allocations start. They end
-at 00:00 the next calendar day. Nothing new starts Saturday or Sunday.
+Each week on `amd-aifw-sglang-v2` (partition MaxTime 3-00:00:00):
+- Block 1: Monday 07:00 → Wednesday 07:00 Asia/Taipei (48h, 2 days)
+- Block 2: Wednesday 07:00 → Saturday 07:00 Asia/Taipei (72h, 3 days)
+Nothing new starts Saturday or Sunday.
 
 Cluster clock is UTC. 07:00 Taipei is 23:00 UTC the previous day.
-QoS wall clock caps a job at 24h. --begin only delays eligibility; it does
-not reserve a node.
+--begin only delays eligibility; it does not reserve a node.
 
 Idempotent. Re-running fills missing slots and replaces pending holds for a
-target day that sit on a retired partition. Running jobs and one-off holds on
+target block that sit on a retired partition. Running jobs and one-off holds on
 PARTITION are left alone.
 """
 
@@ -31,7 +32,13 @@ PARTITION = "amd-aifw-sglang-v2"
 GPUS = "8"
 NODES = 3
 START_HOUR = 7
-WALL = timedelta(hours=17)
+# (ISO weekday of block start, block duration):
+# Mon 07:00 -> Wed 07:00 (2d), Wed 07:00 -> Sat 07:00 (3d).
+WEEK_BLOCKS = (
+    (1, timedelta(days=2)),
+    (3, timedelta(days=3)),
+)
+DEFAULT_WALL = timedelta(days=2)
 MIN_WALL = timedelta(minutes=30)
 
 LOG = os.path.expanduser("~/hold-chain.log")
@@ -117,7 +124,7 @@ def skip_dates():
 
 
 def weekday_windows(now, through, skip=()):
-    """(start, end) in Taipei for each Mon–Fri 07:00 window still open."""
+    """(start, end) in Taipei for each Mon–Wed (2d) and Wed–Sat (3d) block still open."""
     if now.isoweekday() <= 5:
         first = week_monday(now)
     else:
@@ -125,12 +132,14 @@ def weekday_windows(now, through, skip=()):
     last = at_start_hour(through) if through else first + timedelta(days=4)
     if last < first:
         last = first
-    start = first
-    while start <= last:
-        end = start + WALL
-        if start.isoweekday() <= 5 and end > now and start.strftime("%Y-%m-%d") not in skip:
-            yield start, end
-        start += timedelta(days=1)
+    week = first
+    while week <= last:
+        for iso_day, duration in WEEK_BLOCKS:
+            start = week + timedelta(days=iso_day - 1)
+            end = start + duration
+            if start <= last and end > now and start.strftime("%Y-%m-%d") not in skip:
+                yield start, end
+        week += timedelta(days=7)
 
 
 def parse_job(jid):
@@ -163,7 +172,7 @@ def parse_job(jid):
         "state": field("JobState") or "",
         "reason": field("Reason") or "",
         "end": ts(field("EndTime")),
-        "timelimit": parse_timelimit(tl_raw) if tl_raw else WALL,
+        "timelimit": parse_timelimit(tl_raw) if tl_raw else DEFAULT_WALL,
         "begin_dt": begin_dt,
         "partition": field("Partition") or "",
     }
@@ -196,15 +205,15 @@ def job_window_end(job):
     if not job["day"]:
         return None
     start = datetime.strptime(job["day"], "%Y%m%d").replace(tzinfo=TPE, hour=START_HOUR)
-    return (start + WALL).astimezone(timezone.utc)
+    return (start + job["timelimit"]).astimezone(timezone.utc)
 
 
 def hold_body(end):
     """Sleep until the window end, not for the whole Slurm time limit.
 
-    TimeLimit starts when the job actually runs. A 17h limit that starts at
-    11:00 would still be allocated at 04:00 the next day. Exiting at 00:00
-    Taipei releases the node before the next day's 07:00 jobs are eligible.
+    TimeLimit starts when the job actually runs. Exiting at the block's
+    scheduled 07:00 Taipei end releases the node right as the next block
+    becomes eligible.
     """
     end_epoch = int(end.astimezone(timezone.utc).timestamp())
     return (
@@ -297,11 +306,11 @@ def release_held(jobs, now):
     return True
 
 
-def is_full_slot(job, start):
-    """A future weekday slot: --begin at 07:00 Taipei and a 17h limit."""
+def is_full_slot(job, start, end):
+    """A future block slot: --begin at 07:00 Taipei and full block duration."""
     if job["begin_dt"] is None:
         return False
-    if job["timelimit"] < WALL - timedelta(minutes=2):
+    if job["timelimit"] < (end - start) - timedelta(minutes=2):
         return False
     start_utc = start.astimezone(timezone.utc)
     return abs(job["begin_dt"] - start_utc) <= timedelta(minutes=5)
@@ -316,10 +325,10 @@ def fresh_name(day, used):
     return None
 
 
-def drop_bad_pending(jobs, start):
-    """Pending jobs for this day on a retired partition.
+def drop_bad_pending(jobs, start, end):
+    """Pending jobs for this block on a retired partition.
 
-    Pending jobs on PARTITION that are not a 07:00 / 17h slot are one-off
+    Pending jobs on PARTITION that are not a standard block slot are one-off
     holds the user asked for by hand and are left alone.
     """
     day = start.strftime("%Y%m%d")
@@ -329,15 +338,15 @@ def drop_bad_pending(jobs, start):
         if job["day"] == day
         and job["state"] == "PENDING"
         and job.get("partition") != PARTITION
-        and not is_full_slot(job, start)
+        and not is_full_slot(job, start, end)
     ]
 
 
-def ensure_future(jobs, start):
+def ensure_future(jobs, start, end):
     day = start.strftime("%Y%m%d")
     mine = [job for job in jobs if job["day"] == day and job["state"] in ACTIVE]
-    good = [job for job in mine if is_full_slot(job, start)]
-    end = start + WALL
+    good = [job for job in mine if is_full_slot(job, start, end)]
+    wall = end - start
     log(
         f"future {start:%a %F %H:%M} → {end:%a %F %H:%M} TPE: "
         f"{len(good)}/{NODES} slots ({', '.join(str(job['id']) for job in good) or 'none'})"
@@ -348,7 +357,7 @@ def ensure_future(jobs, start):
         if name is None:
             log(f"no free job name for {day}")
             return
-        if submit(WALL, name, end, begin=start) is None:
+        if submit(wall, name, end, begin=start) is None:
             return
 
 
@@ -409,7 +418,7 @@ def ensure_current(jobs, start, end, now):
                 return
             spans.append((moment, end_utc))
         return
-    log("current window already has three nodes through midnight")
+    log(f"current window already has {NODES} nodes through {end:%a %F %H:%M} TPE")
 
 
 def main():
@@ -445,9 +454,9 @@ def main():
         jobs = list_hold_jobs()
 
     bad = []
-    for start, _end in windows:
+    for start, end in windows:
         if now < start:
-            bad.extend(drop_bad_pending(jobs, start))
+            bad.extend(drop_bad_pending(jobs, start, end))
     if not cancel_all(bad, "cancel pending on a retired partition"):
         return
     cancelled = {job["id"] for job in bad}
@@ -455,7 +464,7 @@ def main():
 
     for start, end in windows:
         if now < start:
-            ensure_future(jobs, start)
+            ensure_future(jobs, start, end)
         else:
             ensure_current(jobs, start, end, now)
 
