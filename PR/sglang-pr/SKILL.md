@@ -14,6 +14,7 @@ Reviewers judge the diff, not the description. Maintainers have asked for small,
 | Must-have only | Keep a hunk only if this PR's Test plan measures its gain, or another kept hunk needs it (correctness, a gate, a test). Drop opportunistic refactors and micro-cleanups, above all those that touch CUDA or shared code: #52766's merged RNG draws, lazy `BumpAllocator` and cached output init changed CUDA behaviour for no measured gain |
 | No dependency PRs in the branch | The reviewer sees the whole branch against `main`; "review the last two commits" does not shrink it. #52764 showed 16 files and +1,338 lines while its own change was 10 files and +635. Wait until the dependency merges, then open |
 | Self-review | Run the `sglang-pr-review` skill on `git diff upstream/main...HEAD` (and a Bugbot subagent). Fix every Must fix before `gh pr create` |
+| Cross-model review | Then run the GPT-Astra reviewer subagent below. Fix every Must fix before `gh pr create` and before every push to an open PR |
 
 Then write the description: three sections, in this order: **Summary**, **Scope**, **Test plan**. Nothing else.
 
@@ -333,6 +334,32 @@ git worktree add -b jacob/<topic> ~/PR/wt-<topic> upstream/main
 ```
 
 Before pushing, self-review the full branch diff with the `sglang-pr-review` skill and fix every Must fix. Check the size: `git diff --stat upstream/main...HEAD` should show one mechanism and its tests; if it shows more, split it first.
+
+### Cross-model review (automatic, every push)
+
+A second model finds what the author model misses: #60417's private review caught an aiter version with the kernel but no capability query, a missing `SGLANG_USE_AITER` gate, and a byte-identical claim aiter's own docstring contradicts. Do not ask the user to open another session. Before `gh pr create`, and before every push to an open PR, call the Task tool:
+
+| Field | Value |
+| --- | --- |
+| `subagent_type` | `generalPurpose` |
+| `model` | the newest `gpt-*-astra-high` slug in the available subagent models (today `gpt-6.3-astra-high`). If none is listed, tell the user; do not substitute another model |
+| `run_in_background` | `false` |
+| `description` | `GPT-Astra review <topic>` |
+
+The prompt carries everything, since the subagent sees no chat history: the worktree path, the base (`upstream/main`), the PR number if open, the PR body draft, and these rules:
+
+```text
+Read and follow /home/jacchang/.cursor/skills/sglang-pr-review/SKILL.md and review
+`git diff upstream/main...HEAD` in <worktree>. Check every claim in the PR body against
+the diff and against the aiter source the image ships (~/PR/aiter, upstream/main at the
+image date). Review only: do not edit files, commit, push, comment on GitHub, or start
+anything on a GPU. Return Must fix / Should fix / Nit, each with file:line, the evidence,
+and a suggested fix.
+```
+
+Keep it to about five minutes. Ask for one question per finding to check, not a survey of aiter history and tuning tables; add "Stop after about 15 tool calls and return what you have; mark the rest unverified." If it has not answered after 10 minutes, resume it with `interrupt: true` and ask for the review from what it has read (#60417's first run stalled for 12 minutes on one command).
+
+Then fix every Must fix, and fix each Should fix or give the reason not to. Rerun the reviewer on the new diff until it returns no Must fix, at most three rounds; after that, show the user what is still open. Report the reviewer's findings and what changed next to the PR link.
 
 Commit with the identity explicitly, since a fresh worktree inherits no local git config and
 `~/.gitconfig` may be unset. Pass it per-command rather than writing config:
